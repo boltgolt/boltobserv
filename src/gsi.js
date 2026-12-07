@@ -3,6 +3,12 @@ const config = require("./loadconfig")
 
 let server = http.createServer(handleRequest)
 
+// Steam IDs of players that have been alive during a live round. A coach in a
+// player slot (e.g. on FACEIT) is listed as an extra team member that is killed
+// at the start of every round, so they never show up here and stay off the radar.
+let seenAlive = new Set()
+let lastRound = null
+
 server.on("error", err => {
 	console.error("GSI server error:", err)
 })
@@ -49,6 +55,13 @@ function handleRequest(req, res) {
 		}
 
 		if (game.map) {
+			// The round number going down means a new match started, possibly with
+			// different coaches
+			if (typeof game.map.round == "number") {
+				if (lastRound !== null && game.map.round < lastRound) seenAlive.clear()
+				lastRound = game.map.round
+			}
+
 			process.send({
 				type: "map",
 				data: game.map.name
@@ -57,11 +70,17 @@ function handleRequest(req, res) {
 
 		if (game.allplayers) {
 			let playerArr = []
+			let roundLive = game.round && game.round.phase == "live"
 
 			for (let id in game.allplayers) {
 				if (!Number.isInteger(game.allplayers[id].observer_slot)) continue
 
 				let player = game.allplayers[id]
+
+				if (roundLive && player.state.health > 0) seenAlive.add(id)
+				// Skip players that have never been alive in a live round, like coaches
+				if (!seenAlive.has(id)) continue
+
 				let pos = player.position.split(", ")
 				let angle = 0
 				let hasBomb = false
@@ -117,6 +136,19 @@ function handleRequest(req, res) {
 					}
 				})
 			}
+
+			// The radar only has dots for observer slots 0 to 9. A coach can push a
+			// real player outside that range, so move those players into a free slot
+			let usedSlots = new Set(playerArr.map(player => player.num).filter(num => num >= 0 && num <= 9))
+			let freeSlots = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0].filter(num => !usedSlots.has(num))
+
+			playerArr = playerArr.filter(player => {
+				if (player.num >= 0 && player.num <= 9) return true
+				if (freeSlots.length == 0) return false
+
+				player.num = freeSlots.shift()
+				return true
+			})
 
 			process.send({
 				type: "players",
